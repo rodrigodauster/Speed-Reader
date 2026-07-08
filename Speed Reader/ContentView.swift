@@ -1,13 +1,10 @@
-// SPEED READER
-// v2.0
-// (c) Rodrigo Dauster, 2026
 import SwiftUI
 import UniformTypeIdentifiers
 import PDFKit
 import Combine
 import AVFoundation
 
-// MARK: - Global Enums
+// MARK: - FILE: Enums.swift
 enum FontDesignWrapper: String, CaseIterable, Identifiable {
     case courier = "Courier"
     case sansSerif = "Sans Serif"
@@ -34,7 +31,6 @@ enum SentenceEndingOption: String, CaseIterable, Identifiable {
     case fifty = "50% WPM"
     case oneHundred = "100% WPM"
     var id: String { self.rawValue }
-    
     var multiplier: Double {
         switch self {
         case .twentyFive: return 4.0
@@ -44,7 +40,8 @@ enum SentenceEndingOption: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - Speech Manager
+// MARK: - FILE: SpeechManager.swift
+@MainActor // FIX: Ensures this runs safely on the UI thread
 class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     var onSentenceFinished: (() -> Void)?
@@ -97,18 +94,13 @@ class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     
     func speak(text: String, wpm: Int) {
         let utterance = AVSpeechUtterance(string: text)
-        
-        if let voice = preferredVoice {
-            utterance.voice = voice
-        }
+        if let voice = preferredVoice { utterance.voice = voice }
         
         let baseRate: Float = 0.5
         let extraSpeed = Float(wpm - 300) / 1000.0
         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, baseRate + extraSpeed)
         
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
+        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         synthesizer.speak(utterance)
     }
     
@@ -116,42 +108,36 @@ class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         synthesizer.stopSpeaking(at: .immediate)
     }
     
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        DispatchQueue.main.async {
+    // Delegate must be non-isolated to accept system calls from background threads
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        // Hop back to the Main Thread to update the UI
+        Task { @MainActor in
             self.onSentenceFinished?()
         }
     }
 }
 
-// MARK: - Main View
-struct ContentView: View {
-    // MARK: - State Variables
-    @State private var allWords: [String] = [
+// MARK: - FILE: SpeedReaderViewModel.swift
+@MainActor // FIX: Ensures this runs safely on the UI thread
+class SpeedReaderViewModel: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    @Published var allWords: [String] = [
         "Welcome.", "This", "prototype", "app", "offers", "a", "speed", "reader",
-        "that", "implements", "both", "RSVP", "(Rapid", "Serial", "Visual", "Presentation)",
-        "and", "teleprompter-style", "reading", "modes", "with", "voice", "over.",
-        "This", "app", "was", "vibe-coded;", "it", "has", "only", "been", "tested", "on", "iOS", "26+,", "on", "an", "iPhone 17.",
-        "So,", "apologies", "if", "you", "experience", "issues.",
-        "If", "you", "have", "any", "suggestions,", "please",
-        "message", "me", "on", "LinkedIn/rdauster."
+        "that", "implements", "both", "RSVP", "and", "teleprompter-style", "modes.",
+        "Use", "the", "clipboard", "icon", "to", "paste", "text."
     ]
-    @State private var currentWordIndex: Double = 0.0
-    @State private var fileName: String = "No File Selected"
+    @Published var currentWordIndex: Double = 0.0
+    @Published var fileName: String = "No File Selected"
     
-    // Settings
-    @State private var wpmSpeed: Int = 300
-    @State private var isDarkMode: Bool = true
-    @State private var isVoiceEnabled: Bool = false
+    @Published var wpmSpeed: Int = 300
+    @Published var isDarkMode: Bool = true
+    @Published var isVoiceEnabled: Bool = false
     
-    // Customization
-    @State private var showSettings: Bool = false
-    @State private var anchorColor: Color = .red
-    @State private var selectedFontDesign: FontDesignWrapper = .courier
-    @State private var selectedFontSize: FontSizeOption = .medium
-    @State private var sentenceEnding: SentenceEndingOption = .fifty
+    @Published var anchorColor: Color = .red
+    @Published var fontDesign: FontDesignWrapper = .courier
+    @Published var fontSizeOption: FontSizeOption = .medium
+    @Published var sentenceEnding: SentenceEndingOption = .fifty
     
-    // Control State
-    @State private var activelyReading: Bool = false {
+    @Published var activelyReading: Bool = false {
         didSet {
             if activelyReading {
                 startTimer()
@@ -162,260 +148,28 @@ struct ContentView: View {
             }
         }
     }
-    @State private var showingFileImporter = false
-    @State private var showError: Bool = false
-    @State private var errorMessage: String = ""
+    @Published var showError: Bool = false
+    @Published var errorMessage: String = ""
     
-    // Audio Manager
-    @StateObject private var speechManager = SpeechManager()
+    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var timerCancellable: AnyCancellable?
+    private var lastUpdateTime: TimeInterval = 0
     
-    // Timer State
-    @State private var timerCancellable: AnyCancellable?
-    @State private var lastUpdateTime: TimeInterval = 0
-    
-    // Colors
-    var backgroundColor: Color { isDarkMode ? .black : .white }
-    var primaryTextColor: Color { isDarkMode ? .white : .black }
-    var secondaryGreyColor: Color { isDarkMode ? Color(white: 0.5) : Color.black.opacity(0.5) }
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                backgroundColor.ignoresSafeArea()
-                
-                VStack(spacing: 0) {
-                    
-                    // MARK: Top Bar
-                    HStack {
-                        Spacer()
-                        Button {
-                            stopReading()
-                            showSettings = true
-                        } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.system(size: 24))
-                                .foregroundColor(primaryTextColor)
-                        }
-                        .padding(.top, 50)
-                        .padding(.trailing, 30)
-                    }
-                    
-                    Spacer()
-                    
-                    // MARK: Reading Area
-                    VStack {
-                        if !allWords.isEmpty,
-                           Int(currentWordIndex) < allWords.count {
-                            
-                            if isVoiceEnabled {
-                                TeleprompterView(
-                                    allWords: allWords,
-                                    currentIndex: Int(currentWordIndex),
-                                    textColor: primaryTextColor,
-                                    fontDesign: selectedFontDesign.design,
-                                    fontSizeOffset: selectedFontSize.offset
-                                )
-                            } else {
-                                RSVPTextView(
-                                    word: allWords[Int(currentWordIndex)],
-                                    textColor: primaryTextColor,
-                                    anchorColor: anchorColor,
-                                    fontDesign: selectedFontDesign.design,
-                                    fontSizeOffset: selectedFontSize.offset
-                                )
-                            }
-                        } else {
-                            Text("...")
-                                .foregroundColor(primaryTextColor)
-                        }
-                    }
-                    .frame(height: 350)
-                    .onTapGesture {
-                        handlePlayPause()
-                    }
-                    
-                    Spacer()
-                    
-                    // MARK: Controls Dashboard
-                    VStack(spacing: 25) {
-                        
-                        // Info & Progress
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(fileName)
-                                .font(.system(size: 17, weight: .medium))
-                                .foregroundColor(secondaryGreyColor)
-                                .lineLimit(1)
-                            
-                            GeometryReader { geometry in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(secondaryGreyColor.opacity(0.5))
-                                        .frame(height: 8)
-                                    
-                                    Capsule()
-                                        .fill(isDarkMode ? Color.white : Color.black)
-                                        .frame(width: calculateBarWidth(totalWidth: geometry.size.width), height: 8)
-                                }
-                                .gesture(DragGesture(minimumDistance: 0)
-                                    .onChanged({ value in
-                                        stopReading()
-                                        let percentage = min(max(0, value.location.x / geometry.size.width), 1)
-                                        currentWordIndex = Double(percentage) * Double(max(allWords.count - 1, 1))
-                                    }))
-                            }
-                            .frame(height: 8)
-                            
-                            HStack {
-                                Spacer()
-                                Text(calculatePercentage())
-                                    .font(.system(size: 17, weight: .medium, design: .monospaced))
-                                    .foregroundColor(secondaryGreyColor)
-                            }
-                        }
-                        .padding(.horizontal, 30)
-                        
-                        // Playback Controls
-                        HStack(spacing: 50) {
-                            Button(action: jumpToPreviousSentence) {
-                                Image(systemName: "backward.fill")
-                                    .font(.system(size: 28))
-                                    .foregroundColor(primaryTextColor)
-                            }
-                            
-                            Button(action: handlePlayPause) {
-                                Image(systemName: activelyReading ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 44))
-                                    .foregroundColor(primaryTextColor)
-                            }
-                            
-                            Button(action: jumpToNextSentence) {
-                                Image(systemName: "forward.fill")
-                                    .font(.system(size: 28))
-                                    .foregroundColor(primaryTextColor)
-                            }
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        .padding(.vertical, 10)
-                        
-                        // Speed Controls
-                        HStack(spacing: 30) {
-                            Button {
-                                if wpmSpeed > 50 {
-                                    wpmSpeed -= 50
-                                    if activelyReading && isVoiceEnabled { speakCurrentSentence() }
-                                }
-                            } label: {
-                                Image(systemName: "minus")
-                                    .font(.system(size: 20, weight: .bold))
-                                    .foregroundColor(primaryTextColor)
-                            }
-                            
-                            Text("\(wpmSpeed) WPM")
-                                .font(.system(size: 18, weight: .bold, design: .monospaced))
-                                .foregroundColor(primaryTextColor)
-                                .frame(minWidth: 100)
-                            
-                            Button {
-                                if wpmSpeed < 1000 {
-                                    wpmSpeed += 50
-                                    if activelyReading && isVoiceEnabled { speakCurrentSentence() }
-                                }
-                            } label: {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 20, weight: .bold))
-                                    .foregroundColor(primaryTextColor)
-                            }
-                        }
-                        .buttonStyle(PlainButtonStyle())
-                        
-                        // Toolbar
-                        HStack {
-                            Button(action: toggleVoice) {
-                                Image(systemName: isVoiceEnabled ? "speaker.slash.fill" : "bubble.right.fill")
-                                    .font(.system(size: 22))
-                                    .foregroundColor(secondaryGreyColor)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                            
-                            Spacer()
-                            
-                            Button {
-                                stopReading()
-                                showingFileImporter = true
-                            } label: {
-                                Image(systemName: "square.and.arrow.up")
-                                    .font(.system(size: 22))
-                                    .foregroundColor(secondaryGreyColor)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                            
-                            Spacer()
-                            
-                            Button { isDarkMode.toggle() } label: {
-                                Image(systemName: isDarkMode ? "sun.max.fill" : "moon.fill")
-                                    .font(.system(size: 22))
-                                    .foregroundColor(secondaryGreyColor)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                        }
-                        .padding(.horizontal, 40)
-                        .padding(.top, 10)
-                        .padding(.bottom, 20)
-                    }
-                    .background(backgroundColor)
-                }
-            }
-            .navigationBarHidden(true)
-            .navigationDestination(isPresented: $showSettings) {
-                SettingsView(
-                    anchorColor: $anchorColor,
-                    fontDesign: $selectedFontDesign,
-                    selectedFontSize: $selectedFontSize,
-                    sentenceEnding: $sentenceEnding,
-                    selectedVoiceId: $speechManager.currentVoiceId,
-                    availableVoices: speechManager.availableVoices,
-                    isDarkMode: isDarkMode
-                )
-            }
-        }
-        .fileImporter(
-            isPresented: $showingFileImporter,
-            allowedContentTypes: [UTType.plainText, UTType.pdf, UTType.text],
-            allowsMultipleSelection: false
-        ) { result in
-            handleFileImport(result: result)
-        }
-        .alert(isPresented: $showError) {
-            Alert(title: Text("Error"), message: Text(errorMessage), dismissButton: .default(Text("OK")))
-        }
-        .onAppear {
-            lastUpdateTime = Date().timeIntervalSince1970
-            speechManager.onSentenceFinished = {
-                if activelyReading && isVoiceEnabled {
-                    advanceToNextSentence()
-                }
-            }
-        }
-    }
-    
-    // MARK: - Logic & Helpers
-    
-    func startTimer() {
+    // Timer
+    private func startTimer() {
         stopTimer()
         lastUpdateTime = Date().timeIntervalSince1970
         timerCancellable = Timer.publish(every: 0.05, on: .main, in: .common)
             .autoconnect()
-            .sink { _ in
-                handleTimerTick()
-            }
+            .sink { [weak self] _ in self?.handleTimerTick() }
     }
     
-    func stopTimer() {
+    private func stopTimer() {
         timerCancellable?.cancel()
         timerCancellable = nil
     }
     
-    func handleTimerTick() {
+    private func handleTimerTick() {
         if isVoiceEnabled { return }
         
         let now = Date().timeIntervalSince1970
@@ -430,87 +184,126 @@ struct ContentView: View {
         }
         
         if now - lastUpdateTime >= requiredDuration {
-            if currentIndexInt < allWords.count - 1 {
-                currentWordIndex += 1
-                lastUpdateTime = now
-            } else {
-                stopReading()
-                currentWordIndex = 0
-            }
+            advanceWord()
+            lastUpdateTime = now
         }
     }
     
-    func handlePlayPause() {
-        activelyReading.toggle()
-    }
-    
-    func stopReading() {
-        activelyReading = false
-        speechManager.stop()
-    }
-    
-    func startSpeaking() {
-        #if os(iOS)
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
-            print("Audio session error: \(error)")
-        }
-        #endif
-        speakCurrentSentence()
-    }
-    
-    func stopSpeaking() {
-        speechManager.stop()
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
-    }
-    
-    func toggleVoice() {
-        isVoiceEnabled.toggle()
-        stopReading()
-    }
-    
-    func speakCurrentSentence() {
-        let currentIndexInt = Int(currentWordIndex)
-        guard currentIndexInt < allWords.count else { return }
-        let sentence = getRestOfSentence(from: currentIndexInt)
-        speechManager.speak(text: sentence, wpm: wpmSpeed)
-    }
-    
-    func advanceToNextSentence() {
-        let currentIndexInt = Int(currentWordIndex)
-        var i = currentIndexInt
-        while i < allWords.count {
-            if isEndingPunctuation(allWords[i]) {
-                i += 1
-                break
-            }
-            i += 1
-        }
-        if i < allWords.count {
-            currentWordIndex = Double(i)
-            speakCurrentSentence()
+    private func advanceWord() {
+        if Int(currentWordIndex) < allWords.count - 1 {
+            currentWordIndex += 1
         } else {
-            stopReading()
+            activelyReading = false
             currentWordIndex = 0
         }
     }
     
-    func calculateBarWidth(totalWidth: CGFloat) -> CGFloat {
-        if allWords.isEmpty { return 0 }
-        let progress = currentWordIndex / Double(max(allWords.count - 1, 1))
-        return totalWidth * CGFloat(progress)
+    // Audio Helpers
+    func speakCurrentSentence(with manager: SpeechManager) {
+        let currentIndexInt = Int(currentWordIndex)
+        guard currentIndexInt < allWords.count else { return }
+        let sentence = getRestOfSentence(from: currentIndexInt)
+        manager.speak(text: sentence, wpm: wpmSpeed)
     }
     
-    func calculatePercentage() -> String {
-        if allWords.isEmpty { return "0%" }
-        let progress = Double(currentWordIndex + 1) / Double(allWords.count)
-        return "\(Int(progress * 100))%"
+    private func startSpeaking() { }
+    private func stopSpeaking() { }
+    
+    // Logic
+    func jumpToPreviousSentence(speechManager: SpeechManager) {
+        let currentIndexInt = Int(currentWordIndex)
+        if currentIndexInt <= 0 { return }
+        var i = currentIndexInt - 2
+        while i >= 0 {
+            if isEndingPunctuation(allWords[i]) {
+                currentWordIndex = Double(i + 1)
+                lastUpdateTime = Date().timeIntervalSince1970
+                if activelyReading && isVoiceEnabled { speakCurrentSentence(with: speechManager) }
+                return
+            }
+            i -= 1
+        }
+        currentWordIndex = 0
+        lastUpdateTime = Date().timeIntervalSince1970
+        if activelyReading && isVoiceEnabled { speakCurrentSentence(with: speechManager) }
     }
     
+    func jumpToNextSentence(speechManager: SpeechManager) {
+        let currentIndexInt = Int(currentWordIndex)
+        if currentIndexInt >= allWords.count - 1 { return }
+        var i = currentIndexInt
+        while i < allWords.count - 1 {
+            if isEndingPunctuation(allWords[i]) {
+                currentWordIndex = Double(i + 1)
+                lastUpdateTime = Date().timeIntervalSince1970
+                return
+            }
+            i += 1
+        }
+        if i >= allWords.count - 1 {
+            activelyReading = false
+            currentWordIndex = 0
+        }
+    }
+    
+    func advanceToNextSentence(speechManager: SpeechManager) {
+        let currentIndexInt = Int(currentWordIndex)
+        var i = currentIndexInt
+        while i < allWords.count {
+            if isEndingPunctuation(allWords[i]) { i += 1; break }
+            i += 1
+        }
+        if i < allWords.count {
+            currentWordIndex = Double(i)
+            speakCurrentSentence(with: speechManager)
+        } else {
+            activelyReading = false
+            speechManager.stop()
+            currentWordIndex = 0
+        }
+    }
+    
+    // File/Text
+    func processPastedText(_ text: String) {
+        processContent(text, name: "Pasted Text")
+    }
+    
+    func processFile(url: URL) {
+        if url.startAccessingSecurityScopedResource() {
+            defer { url.stopAccessingSecurityScopedResource() }
+            var content = ""
+            if url.pathExtension.lowercased() == "pdf" {
+                if let pdf = PDFDocument(url: url) {
+                    for i in 0..<pdf.pageCount {
+                        content += (pdf.page(at: i)?.string ?? "") + " "
+                    }
+                }
+            } else {
+                content = (try? String(contentsOf: url, encoding: .utf8)) ??
+                          (try? String(contentsOf: url, encoding: .ascii)) ??
+                          (try? String(contentsOf: url, encoding: .isoLatin1)) ?? ""
+            }
+            if content.isEmpty {
+                errorMessage = "Could not read text."; showError = true; return
+            }
+            processContent(content, name: url.lastPathComponent)
+        } else {
+            errorMessage = "Permission denied."; showError = true
+        }
+    }
+    
+    private func processContent(_ content: String, name: String) {
+        let cleaned = content.replacingOccurrences(of: "\n", with: " ")
+        let words = cleaned.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        DispatchQueue.main.async {
+            self.activelyReading = false
+            self.allWords = words
+            self.currentWordIndex = 0
+            self.fileName = name
+        }
+    }
+    
+    // Helpers
     func isEndingPunctuation(_ word: String) -> Bool {
         return word.hasSuffix(".") || word.hasSuffix("!") || word.hasSuffix("?")
     }
@@ -527,92 +320,270 @@ struct ContentView: View {
         return result
     }
     
-    func jumpToPreviousSentence() {
-        stopReading()
-        let currentIndexInt = Int(currentWordIndex)
-        if currentIndexInt <= 0 { return }
-        var i = currentIndexInt - 2
-        while i >= 0 {
-            if isEndingPunctuation(allWords[i]) {
-                currentWordIndex = Double(i + 1)
-                lastUpdateTime = Date().timeIntervalSince1970
-                return
-            }
-            i -= 1
-        }
-        currentWordIndex = 0
-        lastUpdateTime = Date().timeIntervalSince1970
+    func calculatePercentage() -> String {
+        if allWords.isEmpty { return "0%" }
+        let progress = Double(currentWordIndex + 1) / Double(allWords.count)
+        return "\(Int(progress * 100))%"
     }
     
-    func jumpToNextSentence() {
-        stopReading()
-        let currentIndexInt = Int(currentWordIndex)
-        if currentIndexInt >= allWords.count - 1 { return }
-        var i = currentIndexInt
-        while i < allWords.count - 1 {
-            if isEndingPunctuation(allWords[i]) {
-                currentWordIndex = Double(i + 1)
-                lastUpdateTime = Date().timeIntervalSince1970
-                return
-            }
-            i += 1
-        }
-    }
-    
-    func handleFileImport(result: Result<[URL], Error>) {
-        do {
-            guard let selectedFile: URL = try result.get().first else { return }
-            if selectedFile.startAccessingSecurityScopedResource() {
-                defer { selectedFile.stopAccessingSecurityScopedResource() }
-                
-                var fileContent = ""
-                let name = selectedFile.lastPathComponent
-                
-                if selectedFile.pathExtension.lowercased() == "pdf" {
-                    if let pdfDocument = PDFDocument(url: selectedFile) {
-                        for i in 0 ..< pdfDocument.pageCount {
-                            fileContent += (pdfDocument.page(at: i)?.string ?? "") + " "
-                        }
-                    }
-                } else {
-                    if let content = try? String(contentsOf: selectedFile, encoding: .utf8) {
-                        fileContent = content
-                    } else if let content = try? String(contentsOf: selectedFile, encoding: .ascii) {
-                        fileContent = content
-                    } else if let content = try? String(contentsOf: selectedFile, encoding: .isoLatin1) {
-                        fileContent = content
-                    } else {
-                        throw NSError(domain: "App", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unknown Text Encoding"])
-                    }
-                }
-                
-                let finalContent = fileContent
-                DispatchQueue.main.async {
-                    self.processContent(finalContent, name: name)
-                }
-            }
-        } catch {
-            self.errorMessage = error.localizedDescription
-            self.showError = true
-        }
-    }
-    
-    func processContent(_ content: String, name: String) {
-        let cleaned = content.replacingOccurrences(of: "\n", with: " ")
-        let words = cleaned.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
-        if words.isEmpty {
-            self.errorMessage = "No text found."
-            self.showError = true
-            return
-        }
-        self.stopReading()
-        self.allWords = words
-        self.currentWordIndex = 0
-        self.fileName = name
+    func calculateBarWidth(totalWidth: CGFloat) -> CGFloat {
+        if allWords.isEmpty { return 0 }
+        let progress = currentWordIndex / Double(max(allWords.count - 1, 1))
+        return totalWidth * CGFloat(progress)
     }
 }
 
-// MARK: - Settings View
+// MARK: - FILE: ContentView.swift
+struct ContentView: View {
+    @StateObject private var viewModel = SpeedReaderViewModel()
+    @StateObject private var speechManager = SpeechManager()
+    
+    @State private var showingFileImporter = false
+    @State private var showingPasteSheet = false
+    @State private var showingSettings = false
+    
+    var backgroundColor: Color { viewModel.isDarkMode ? .black : .white }
+    var primaryTextColor: Color { viewModel.isDarkMode ? .white : .black }
+    var secondaryGreyColor: Color { viewModel.isDarkMode ? Color(white: 0.5) : Color.black.opacity(0.5) }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                backgroundColor.ignoresSafeArea()
+                
+                VStack(spacing: 0) {
+                    // Top Bar
+                    HStack {
+                        Spacer()
+                        Button {
+                            stopReading()
+                            showingSettings = true
+                        } label: {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.system(size: 24))
+                                .foregroundColor(primaryTextColor)
+                        }
+                        .padding(.top, 50)
+                        .padding(.trailing, 30)
+                    }
+                    Spacer()
+                    
+                    // Reading Area
+                    VStack {
+                        if !viewModel.allWords.isEmpty,
+                           Int(viewModel.currentWordIndex) < viewModel.allWords.count {
+                            if viewModel.isVoiceEnabled {
+                                TeleprompterView(
+                                    allWords: viewModel.allWords,
+                                    currentIndex: Int(viewModel.currentWordIndex),
+                                    textColor: primaryTextColor,
+                                    fontDesign: viewModel.fontDesign.design,
+                                    fontSizeOffset: viewModel.fontSizeOption.offset,
+                                    isEndingPunctuation: viewModel.isEndingPunctuation
+                                )
+                            } else {
+                                RSVPTextView(
+                                    word: viewModel.allWords[Int(viewModel.currentWordIndex)],
+                                    textColor: primaryTextColor,
+                                    anchorColor: viewModel.anchorColor,
+                                    fontDesign: viewModel.fontDesign.design,
+                                    fontSizeOffset: viewModel.fontSizeOption.offset
+                                )
+                            }
+                        } else {
+                            Text("...")
+                                .foregroundColor(primaryTextColor)
+                        }
+                    }
+                    .frame(height: 350)
+                    .onTapGesture { handlePlayPause() }
+                    Spacer()
+                    
+                    // Controls
+                    VStack(spacing: 25) {
+                        // Info
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(viewModel.fileName)
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundColor(secondaryGreyColor)
+                                .lineLimit(1)
+                            
+                            GeometryReader { geometry in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(secondaryGreyColor.opacity(0.5)).frame(height: 8)
+                                    Capsule().fill(viewModel.isDarkMode ? Color.white : Color.black)
+                                        .frame(width: viewModel.calculateBarWidth(totalWidth: geometry.size.width), height: 8)
+                                }
+                                .gesture(DragGesture(minimumDistance: 0)
+                                    .onChanged({ value in
+                                        stopReading()
+                                        let percentage = min(max(0, value.location.x / geometry.size.width), 1)
+                                        viewModel.currentWordIndex = Double(percentage) * Double(max(viewModel.allWords.count - 1, 1))
+                                    }))
+                            }
+                            .frame(height: 8)
+                            
+                            HStack {
+                                Spacer()
+                                Text(viewModel.calculatePercentage())
+                                    .font(.system(size: 17, weight: .medium, design: .monospaced))
+                                    .foregroundColor(secondaryGreyColor)
+                            }
+                        }
+                        .padding(.horizontal, 30)
+                        
+                        // Playback
+                        HStack(spacing: 50) {
+                            Button(action: { viewModel.jumpToPreviousSentence(speechManager: speechManager) }) {
+                                Image(systemName: "backward.fill").font(.system(size: 28)).foregroundColor(primaryTextColor)
+                            }
+                            Button(action: handlePlayPause) {
+                                Image(systemName: viewModel.activelyReading ? "pause.fill" : "play.fill").font(.system(size: 44)).foregroundColor(primaryTextColor)
+                            }
+                            Button(action: { viewModel.jumpToNextSentence(speechManager: speechManager) }) {
+                                Image(systemName: "forward.fill").font(.system(size: 28)).foregroundColor(primaryTextColor)
+                            }
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        
+                        // Speed
+                        HStack(spacing: 30) {
+                            Button {
+                                if viewModel.wpmSpeed > 50 {
+                                    viewModel.wpmSpeed -= 50
+                                    if viewModel.activelyReading && viewModel.isVoiceEnabled { viewModel.speakCurrentSentence(with: speechManager) }
+                                }
+                            } label: { Image(systemName: "minus").font(.system(size: 20, weight: .bold)).foregroundColor(primaryTextColor) }
+                            Text("\(viewModel.wpmSpeed) WPM").font(.system(size: 18, weight: .bold, design: .monospaced)).foregroundColor(primaryTextColor).frame(minWidth: 100)
+                            Button {
+                                if viewModel.wpmSpeed < 1000 {
+                                    viewModel.wpmSpeed += 50
+                                    if viewModel.activelyReading && viewModel.isVoiceEnabled { viewModel.speakCurrentSentence(with: speechManager) }
+                                }
+                            } label: { Image(systemName: "plus").font(.system(size: 20, weight: .bold)).foregroundColor(primaryTextColor) }
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        
+                        // Toolbar
+                        HStack {
+                            Button(action: toggleVoice) {
+                                Image(systemName: viewModel.isVoiceEnabled ? "speaker.slash.fill" : "bubble.right.fill").font(.system(size: 22)).foregroundColor(secondaryGreyColor)
+                            }
+                            Spacer()
+                            Button {
+                                stopReading()
+                                showingPasteSheet = true
+                            } label: {
+                                Image(systemName: "doc.on.clipboard").font(.system(size: 22)).foregroundColor(secondaryGreyColor)
+                            }
+                            Spacer()
+                            Button {
+                                stopReading()
+                                showingFileImporter = true
+                            } label: {
+                                Image(systemName: "square.and.arrow.up").font(.system(size: 22)).foregroundColor(secondaryGreyColor)
+                            }
+                            Spacer()
+                            Button { viewModel.isDarkMode.toggle() } label: {
+                                Image(systemName: viewModel.isDarkMode ? "sun.max.fill" : "moon.fill").font(.system(size: 22)).foregroundColor(secondaryGreyColor)
+                            }
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                        .padding(.horizontal, 40)
+                        .padding(.top, 10)
+                        .padding(.bottom, 20)
+                    }
+                    .background(backgroundColor)
+                }
+            }
+            .navigationBarHidden(true)
+            .navigationDestination(isPresented: $showingSettings) {
+                SettingsView(
+                    anchorColor: $viewModel.anchorColor,
+                    fontDesign: $viewModel.fontDesign,
+                    selectedFontSize: $viewModel.fontSizeOption,
+                    sentenceEnding: $viewModel.sentenceEnding,
+                    selectedVoiceId: $speechManager.currentVoiceId,
+                    availableVoices: speechManager.availableVoices,
+                    isDarkMode: viewModel.isDarkMode
+                )
+            }
+            // FIXED: Modifiers moved inside NavigationStack for correct context
+            .sheet(isPresented: $showingPasteSheet) {
+                TextPasteView(viewModel: viewModel)
+            }
+            .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [UTType.plainText, UTType.pdf, UTType.text], allowsMultipleSelection: false) { result in
+                if let url = try? result.get().first { viewModel.processFile(url: url) }
+            }
+            .alert(isPresented: $viewModel.showError) {
+                Alert(title: Text("Error"), message: Text(viewModel.errorMessage), dismissButton: .default(Text("OK")))
+            }
+        }
+        .onAppear {
+            speechManager.onSentenceFinished = {
+                if viewModel.activelyReading && viewModel.isVoiceEnabled {
+                    viewModel.advanceToNextSentence(speechManager: speechManager)
+                }
+            }
+        }
+    }
+    
+    // Functions
+    func handlePlayPause() {
+        viewModel.activelyReading.toggle()
+        if viewModel.activelyReading {
+            if viewModel.isVoiceEnabled { viewModel.speakCurrentSentence(with: speechManager) }
+        } else {
+            speechManager.stop()
+        }
+    }
+    
+    func stopReading() {
+        viewModel.activelyReading = false
+        speechManager.stop()
+    }
+    
+    func toggleVoice() {
+        viewModel.isVoiceEnabled.toggle()
+        stopReading()
+    }
+}
+
+// MARK: - FILE: TextPasteView.swift
+struct TextPasteView: View {
+    @ObservedObject var viewModel: SpeedReaderViewModel
+    @Environment(\.dismiss) var dismiss
+    @State private var text: String = ""
+
+    var body: some View {
+        NavigationStack {
+            VStack {
+                TextEditor(text: $text)
+                    .padding()
+                    .border(Color.gray.opacity(0.2))
+                    .font(.body)
+                    .foregroundColor(Color.primary)
+                    .background(Color(UIColor.systemBackground))
+                
+                Button("Read") {
+                    viewModel.processPastedText(text)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .padding()
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .navigationTitle("Paste Text")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - FILE: SettingsView.swift
 struct SettingsView: View {
     @Binding var anchorColor: Color
     @Binding var fontDesign: FontDesignWrapper
@@ -623,7 +594,6 @@ struct SettingsView: View {
     var isDarkMode: Bool
     
     var body: some View {
-        // FIXED: Removed NavigationView wrapper. The Form now sits directly in the pushed stack.
         Form {
             Section(header: Text("Text")) {
                 VStack(alignment: .leading) {
@@ -669,13 +639,14 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Teleprompter View
+// MARK: - FILE: TeleprompterView.swift
 struct TeleprompterView: View {
     let allWords: [String]
     let currentIndex: Int
     let textColor: Color
     let fontDesign: Font.Design
     let fontSizeOffset: CGFloat
+    let isEndingPunctuation: (String) -> Bool
     
     var body: some View {
         let range = getSentenceRange(centerIndex: currentIndex)
@@ -690,7 +661,6 @@ struct TeleprompterView: View {
             .animation(.easeInOut, value: range.start)
     }
     
-    // FIX: Self-contained logic so we don't pass functions around
     func getSentenceRange(centerIndex: Int) -> (start: Int, end: Int) {
         var start = centerIndex
         while start > 0 {
@@ -704,12 +674,9 @@ struct TeleprompterView: View {
         }
         return (start: start, end: end)
     }
-    
-    func isEndingPunctuation(_ word: String) -> Bool {
-        return word.hasSuffix(".") || word.hasSuffix("!") || word.hasSuffix("?")
-    }
 }
 
+// MARK: - FILE: RSVPTextView.swift
 struct RSVPTextView: View {
     let word: String
     let textColor: Color
